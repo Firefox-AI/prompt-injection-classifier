@@ -56,7 +56,7 @@ Environment variables:
 - `MAX_TEXT_TOKENS`: limit per text, default 131072. Longer texts get a 413.
 - `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory.
 - `DEVICE`: `cuda` (default) or `cpu`. With `cuda` the Ray actor asks for one GPU, and startup fails if onnxruntime can't use it. `make serve` sets `cpu`.
-- `INTRA_OP_THREADS`: onnxruntime CPU threads per model, default 2. Keep it equal to the Ray actor's `num_cpus`.
+- `INTRA_OP_THREADS`: onnxruntime CPU threads per model, default 2. Also sets the Ray actor's `num_cpus`.
 
 Ray Serve import path for the chart: `prompt_injection_classifier.service:deployment`
 

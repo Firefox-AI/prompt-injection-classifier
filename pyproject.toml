@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=83.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prompt-injection-classifier"
+version = "0.1.0"
+description = "Ray Serve app that classifies text for prompt injection."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { file = "LICENSE" }
+dependencies = [
+    "fastapi==0.133.0",
+    "huggingface_hub>=1.0",
+    # The Ray GPU image keeps numpy 1.26: its pandas breaks on numpy 2.
+    "numpy>=1.26",
+    "onnxruntime>=1.22",
+    # Ray 2.55 calls FieldDescriptor.label, which protobuf 7 removed.
+    "protobuf<7",
+    "pydantic>=2.12,<3",
+    "pydantic_settings>=2.10.1",
+    "ray[serve]==2.55.1",
+    "tokenizers>=0.22",
+]
+
+[dependency-groups]
+test = [
+    "httpx>=0.28.1",
+    "pytest==8.4.2",
+]
+lint = [
+    "pre_commit==4.3.0",
+    "ruff==0.14.0",
+    "ty==0.0.29",
+]
+
+[tool.uv]
+required-version = ">=0.10,<0.12"
+
+[tool.ruff.lint]
+select = ["I"]
+
+[tool.pytest.ini_options]
+testpaths = ["src/tests"]
+pythonpath = ["src"]
+
+[tool.ty.rules]
+all = "error"
+
+[tool.ty.src]
+include = ["src/prompt_injection_classifier"]
