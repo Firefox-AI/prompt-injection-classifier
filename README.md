@@ -35,8 +35,8 @@ One result per text, in order. Up to 64 texts per request.
 
 Texts longer than the model's context are split into overlapping windows:
 
-- A window is the model's max length minus its special tokens, or `WINDOW_TOKENS` if set.
-- Neighbouring windows share `WINDOW_OVERLAP` tokens (default 100), so an injection shorter than that is whole in at least one window.
+- A window is the model's max length minus its special tokens, or `window_tokens` if set for the model.
+- Neighbouring windows share `window_overlap` tokens (default 100), so an injection shorter than that is whole in at least one window.
 - Each window is scored on its own. `scores` is each label's highest score across windows, so for an attack label it is the most suspicious window. `windows` says how many there were.
 
 Errors: 400 for an unknown `model_name`, 413 when a text is over `MAX_TEXT_TOKENS`, 422 for an invalid body, 503 when inference runs out of memory.
@@ -51,8 +51,8 @@ Environment variables:
   - `source`: Hugging Face repo id, or a local directory with the same layout.
   - `onnx_file`: path of the ONNX file inside `source`, default `onnx/model.onnx`. External weights (`<onnx_file>_data`) are loaded too.
   - `revision`: Hugging Face branch, tag or commit to pin. Optional.
-- `WINDOW_TOKENS`: cap on window length, special tokens included. Unset: the model's max length. Smaller windows are faster but change detection quality.
-- `WINDOW_OVERLAP`: tokens shared by neighbouring windows, default 100.
+  - `window_tokens`: window length, special tokens included. Unset: the model's max length. Smaller windows are faster but change detection quality.
+  - `window_overlap`: tokens shared by neighbouring windows, default 100.
 - `MAX_TEXT_TOKENS`: limit per text, default 131072. Longer texts get a 413.
 - `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory.
 - `DEVICE`: `cuda` (default) or `cpu`. With `cuda` the Ray actor asks for one GPU, and startup fails if onnxruntime can't use it. `make serve` sets `cpu`.

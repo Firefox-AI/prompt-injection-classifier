@@ -161,10 +161,9 @@ def test_special_tokens_finds_prefix_and_suffix():
 
 
 def test_scores_wraps_each_window_and_takes_max_per_label(monkeypatch):
-    monkeypatch.setattr(env, "WINDOW_OVERLAP", 1)
     monkeypatch.setattr(env, "BATCH_TOKENS", 5)  # one 5-token window per batch
     clf = object.__new__(OnnxClassifier)
-    clf.prefix, clf.suffix, clf.window = [0], [2], 3
+    clf.prefix, clf.suffix, clf.window, clf.overlap = [0], [2], 3, 1
     seen = []
 
     def score_batch(batch):

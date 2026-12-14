@@ -12,6 +12,13 @@ class ModelSpec(BaseModel):
     onnx_file: str = "onnx/model.onnx"
     # Hugging Face branch, tag or commit. Ignored for local directories.
     revision: str | None = None
+    # Texts longer than one window are split into overlapping windows.
+    # Window length, special tokens included. Unset: the model's max length.
+    # Smaller windows are faster but change detection quality.
+    window_tokens: PositiveInt | None = None
+    # Tokens shared by neighbouring windows, so an injection shorter than that
+    # is whole in at least one window.
+    window_overlap: NonNegativeInt = 100
 
 
 class Env(BaseSettings):
@@ -22,14 +29,6 @@ class Env(BaseSettings):
     # tokenizer.json and the ONNX file. config.json (labels, multi-label) and
     # tokenizer_config.json (max length) are optional.
     MODELS: dict[str, ModelSpec] = {}
-    # Texts longer than one window are split into overlapping windows.
-    # Neighbours share WINDOW_OVERLAP tokens, so
-    # an injection shorter than that is whole in at least one window.
-    WINDOW_OVERLAP: NonNegativeInt = 100
-    # Cap on window length, special tokens included. Unset: the model's max
-    # length. Smaller windows are faster
-    # (attention grows faster than length) but change detection quality.
-    WINDOW_TOKENS: PositiveInt | None = None
     # Upper bound on one text, so a huge page can't hold a replica for minutes.
     MAX_TEXT_TOKENS: PositiveInt = 131_072
     # Windows of one text are scored in batches of up to this many tokens.

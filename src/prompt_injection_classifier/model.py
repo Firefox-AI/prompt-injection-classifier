@@ -58,11 +58,12 @@ class OnnxClassifier:
         )
         if model_max > 100_000:
             model_max = 512
-        model_max = min(model_max, env.WINDOW_TOKENS or model_max)
+        model_max = min(model_max, spec.window_tokens or model_max)
         self.window = model_max - len(self.prefix) - len(self.suffix)
-        if env.WINDOW_OVERLAP >= self.window:
+        self.overlap = spec.window_overlap
+        if self.overlap >= self.window:
             raise ValueError(
-                f"WINDOW_OVERLAP must be in [0, {self.window}) for {spec.source}"
+                f"window_overlap must be below {self.window} for {spec.source}"
             )
 
         provider = f"{env.DEVICE.upper()}ExecutionProvider"
@@ -93,7 +94,7 @@ class OnnxClassifier:
         """
         batch = [
             self.prefix + w + self.suffix
-            for w in windows(ids, self.window, env.WINDOW_OVERLAP)
+            for w in windows(ids, self.window, self.overlap)
         ]
         size = max(1, env.BATCH_TOKENS // len(batch[0]))
         per_window = [
