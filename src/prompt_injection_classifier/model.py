@@ -59,6 +59,10 @@ class OnnxClassifier:
         if model_max > 100_000:
             model_max = 512
         model_max = min(model_max, spec.window_tokens or model_max)
+        if model_max > env.BATCH_TOKENS:
+            raise ValueError(
+                f"BATCH_TOKENS must be at least {model_max} for {spec.source}"
+            )
         self.window = model_max - len(self.prefix) - len(self.suffix)
         self.overlap = spec.window_overlap
         if self.overlap >= self.window:
@@ -80,6 +84,9 @@ class OnnxClassifier:
         # instead: a GPU deployment running on CPU is ~50x slower.
         if provider not in self.session.get_providers():
             raise RuntimeError(f"{provider} is not available")
+        # onnxruntime also retries on CPU after a provider failure at run time
+        # and stays there. Raise instead.
+        self.session.disable_fallback()
         self.input_names = {i.name for i in self.session.get_inputs()}
 
     def encode(self, text: str) -> list[int]:
@@ -96,7 +103,7 @@ class OnnxClassifier:
             self.prefix + w + self.suffix
             for w in windows(ids, self.window, self.overlap)
         ]
-        size = max(1, env.BATCH_TOKENS // len(batch[0]))
+        size = env.BATCH_TOKENS // len(batch[0])
         per_window = [
             s
             for i in range(0, len(batch), size)

@@ -54,7 +54,7 @@ Environment variables:
   - `window_tokens`: window length, special tokens included. Unset: the model's max length. Smaller windows are faster but change detection quality.
   - `window_overlap`: tokens shared by neighbouring windows, default 100.
 - `MAX_TEXT_TOKENS`: limit per text, default 131072. Longer texts get a 413.
-- `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory.
+- `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory. Must fit one full window of each model.
 - `DEVICE`: `cuda` (default) or `cpu`. With `cuda` the Ray actor asks for one GPU, and startup fails if onnxruntime can't use it. `make serve` sets `cpu`.
 - `INTRA_OP_THREADS`: onnxruntime CPU threads per model, default 2. Also sets the Ray actor's `num_cpus`.
 
