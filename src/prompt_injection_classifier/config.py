@@ -29,8 +29,9 @@ class Env(BaseSettings):
     # tokenizer.json and the ONNX file. config.json (labels, multi-label) and
     # tokenizer_config.json (max length) are optional.
     MODELS: dict[str, ModelSpec] = {}
-    # Upper bound on one text, so a huge page can't hold a replica for minutes.
-    MAX_TEXT_TOKENS: PositiveInt = 131_072
+    # Upper bound on all texts of one request, so a huge request can't hold a
+    # replica for minutes.
+    MAX_REQUEST_TOKENS: PositiveInt = 131_072
     # Windows of one text are scored in batches of up to this many tokens.
     # Bounds GPU memory: attention memory grows with batch * length^2.
     BATCH_TOKENS: PositiveInt = 16_384

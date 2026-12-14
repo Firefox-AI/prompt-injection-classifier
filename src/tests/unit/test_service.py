@@ -17,6 +17,7 @@ from prompt_injection_classifier.model import (
 )
 from prompt_injection_classifier.service import (
     MAX_BATCH,
+    MAX_CHARS_PER_TOKEN,
     ClassifierService,
     ClassifyRequest,
     app,
@@ -61,18 +62,28 @@ def test_classify_rejects_unknown_model_name(service, classifier):
     classifier.scores.assert_not_called()
 
 
-def test_classify_rejects_oversized_text_before_any_inference(
+def test_classify_caps_total_tokens_before_any_inference(
     service, classifier, monkeypatch
 ):
-    monkeypatch.setattr(env, "MAX_TEXT_TOKENS", 3)
-    classifier.encode.side_effect = [[1], [1, 2, 3, 4]]
+    monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
+    classifier.encode.side_effect = [[1, 2], [3, 4]]  # each fits, together not
 
     with pytest.raises(HTTPException) as exc:
-        service.classify(ClassifyRequest(model_name="m", texts=["ok", "too long"]))
+        service.classify(ClassifyRequest(model_name="m", texts=["ab", "cd"]))
 
     assert exc.value.status_code == 413
-    assert "texts[1]" in exc.value.detail
     classifier.scores.assert_not_called()
+
+
+def test_classify_rejects_huge_text_before_tokenizing(service, classifier, monkeypatch):
+    monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
+    text = "x" * (3 * MAX_CHARS_PER_TOKEN + 1)
+
+    with pytest.raises(HTTPException) as exc:
+        service.classify(ClassifyRequest(model_name="m", texts=[text]))
+
+    assert exc.value.status_code == 413
+    classifier.encode.assert_not_called()
 
 
 def test_classify_returns_503_on_oom_and_recovers(service, classifier):

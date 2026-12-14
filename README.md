@@ -39,7 +39,7 @@ Texts longer than the model's context are split into overlapping windows:
 - Neighbouring windows share `window_overlap` tokens (default 100), so an injection shorter than that is whole in at least one window.
 - Each window is scored on its own. `scores` is each label's highest score across windows, so for an attack label it is the most suspicious window. `windows` says how many there were.
 
-Errors: 400 for an unknown `model_name`, 413 when a text is over `MAX_TEXT_TOKENS`, 422 for an invalid body, 503 when inference runs out of memory.
+Errors: 400 for an unknown `model_name`, 413 when the texts are over `MAX_REQUEST_TOKENS` in total, 422 for an invalid body, 503 when inference runs out of memory.
 
 There is no auth. The service is meant to be reached only inside the cluster.
 
@@ -53,8 +53,8 @@ Environment variables:
   - `revision`: Hugging Face branch, tag or commit to pin. Optional.
   - `window_tokens`: window length, special tokens included. Unset: the model's max length. Smaller windows are faster but change detection quality.
   - `window_overlap`: tokens shared by neighbouring windows, default 100.
-- `MAX_TEXT_TOKENS`: limit per text, default 131072. Longer texts get a 413.
-- `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory. Must fit one full window of each model.
+- `MAX_REQUEST_TOKENS`: limit on all texts of one request together, default 131072. Longer requests get a 413.
+- `BATCH_TOKENS`: windows of one text run in batches of up to this many tokens, default 16384. Bounds GPU memory, since a replica runs one request at a time. Must fit one full window of each model.
 - `DEVICE`: `cuda` (default) or `cpu`. With `cuda` the Ray actor asks for one GPU, and startup fails if onnxruntime can't use it. `make serve` sets `cpu`.
 - `INTRA_OP_THREADS`: onnxruntime CPU threads per model, default 2. Also sets the Ray actor's `num_cpus`.
 

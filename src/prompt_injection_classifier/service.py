@@ -23,6 +23,8 @@ _log = logging.getLogger(__name__)
 
 OOM_DETAIL = "Classifier is temporarily out of memory. Please try again later."
 MAX_BATCH = 64
+# Generous upper bound, used to reject huge bodies before tokenizing them.
+MAX_CHARS_PER_TOKEN = 10
 
 
 class ClassifyRequest(BaseModel):
@@ -57,6 +59,8 @@ async def log_errors(request: Request, call_next):
 
 
 @serve.deployment(
+    # One request per replica, so BATCH_TOKENS bounds GPU memory.
+    max_ongoing_requests=1,
     ray_actor_options={
         "num_cpus": config.env.INTRA_OP_THREADS,
         "num_gpus": int(config.env.DEVICE == "cuda"),
@@ -80,7 +84,7 @@ class ClassifierService:
         "/classify",
         responses={
             400: {"description": "Unknown model_name"},
-            413: {"description": "A text exceeds MAX_TEXT_TOKENS"},
+            413: {"description": "Texts exceed MAX_REQUEST_TOKENS in total"},
             503: {"description": "Insufficient memory for inference"},
         },
     )
@@ -97,11 +101,13 @@ class ClassifierService:
                 400, f"Unknown model_name. Available: {', '.join(self.classifiers)}"
             )
 
+        limit = config.env.MAX_REQUEST_TOKENS
+        too_long = HTTPException(413, f"texts have more than {limit} tokens in total.")
+        if sum(map(len, req.texts)) > limit * MAX_CHARS_PER_TOKEN:
+            raise too_long
         encoded = [classifier.encode(text) for text in req.texts]
-        limit = config.env.MAX_TEXT_TOKENS
-        for i, ids in enumerate(encoded):
-            if len(ids) > limit:
-                raise HTTPException(413, f"texts[{i}] has more than {limit} tokens.")
+        if sum(map(len, encoded)) > limit:
+            raise too_long
 
         try:
             results = []
