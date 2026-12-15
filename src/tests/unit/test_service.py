@@ -9,12 +9,7 @@ from pydantic import ValidationError
 from ray import serve
 
 from prompt_injection_classifier.config import env
-from prompt_injection_classifier.model import (
-    OnnxClassifier,
-    activate,
-    special_tokens,
-    windows,
-)
+from prompt_injection_classifier.model import OnnxClassifier, activate
 from prompt_injection_classifier.service import (
     MAX_BATCH,
     MAX_CHARS_PER_TOKEN,
@@ -26,9 +21,11 @@ from prompt_injection_classifier.service import (
 
 @pytest.fixture
 def classifier():
-    classifier = Mock()
-    classifier.encode.return_value = [1, 2, 3]
-    classifier.scores.return_value = ({"SAFE": 0.03, "INJECTION": 0.97}, 1)
+    classifier = Mock(max_tokens=8)
+    classifier.encode.side_effect = lambda texts: [[1, 2, 3] for _ in texts]
+    classifier.scores.side_effect = lambda seqs: [
+        {"SAFE": 0.03, "INJECTION": 0.97} for _ in seqs
+    ]
     return classifier
 
 
@@ -40,22 +37,32 @@ def service(classifier):
     return service
 
 
-def test_classify_returns_scores_per_text(service, classifier):
-    classifier.encode.side_effect = [[1], [1, 2, 3]]
-    response = service.classify(ClassifyRequest(model_name="m", texts=["a", "b c"]))
+def request(*texts, model_name="m"):
+    return ClassifyRequest(
+        model_name=model_name,
+        chunks=[{"id": f"c{i}", "text": t} for i, t in enumerate(texts)],
+    )
 
+
+def test_classify_returns_scores_per_chunk_id(service, classifier):
+    classifier.encode.side_effect = None
+    classifier.encode.return_value = [[1], [1, 2, 3]]
+    response = service.classify(request("a", "b c"))
+
+    scores = {"SAFE": 0.03, "INJECTION": 0.97}
     assert response.model_dump() == {
         "model_name": "m",
-        "results": [
-            {"scores": {"SAFE": 0.03, "INJECTION": 0.97}, "tokens": 1, "windows": 1},
-            {"scores": {"SAFE": 0.03, "INJECTION": 0.97}, "tokens": 3, "windows": 1},
+        "chunks": [
+            {"id": "c0", "scores": scores, "tokens": 1},
+            {"id": "c1", "scores": scores, "tokens": 3},
         ],
     }
+    classifier.scores.assert_called_once_with([[1], [1, 2, 3]])
 
 
 def test_classify_rejects_unknown_model_name(service, classifier):
     with pytest.raises(HTTPException) as exc:
-        service.classify(ClassifyRequest(model_name="nope", texts=["hi"]))
+        service.classify(request("hi", model_name="nope"))
 
     assert exc.value.status_code == 400
     assert "Available: m" in exc.value.detail
@@ -66,12 +73,23 @@ def test_classify_caps_total_tokens_before_any_inference(
     service, classifier, monkeypatch
 ):
     monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
-    classifier.encode.side_effect = [[1, 2], [3, 4]]  # each fits, together not
+    classifier.encode.side_effect = lambda texts: [[1, 2] for _ in texts]
 
-    with pytest.raises(HTTPException) as exc:
-        service.classify(ClassifyRequest(model_name="m", texts=["ab", "cd"]))
+    with pytest.raises(HTTPException) as exc:  # each fits, together not
+        service.classify(request("ab", "cd"))
 
     assert exc.value.status_code == 413
+    classifier.scores.assert_not_called()
+
+
+def test_classify_rejects_chunk_over_model_max(service, classifier):
+    classifier.encode.side_effect = lambda texts: [[1] * len(t) for t in texts]
+
+    with pytest.raises(HTTPException) as exc:
+        service.classify(request("ok", "x" * 9))
+
+    assert exc.value.status_code == 413
+    assert "'c1' has 9 tokens" in exc.value.detail
     classifier.scores.assert_not_called()
 
 
@@ -80,24 +98,21 @@ def test_classify_rejects_huge_text_before_tokenizing(service, classifier, monke
     text = "x" * (3 * MAX_CHARS_PER_TOKEN + 1)
 
     with pytest.raises(HTTPException) as exc:
-        service.classify(ClassifyRequest(model_name="m", texts=[text]))
+        service.classify(request(text))
 
     assert exc.value.status_code == 413
     classifier.encode.assert_not_called()
 
 
 def test_classify_returns_503_on_oom_and_recovers(service, classifier):
-    classifier.scores.side_effect = [
-        MemoryError(),
-        ({"SAFE": 0.99, "INJECTION": 0.01}, 1),
-    ]
-    request = ClassifyRequest(model_name="m", texts=["text"])
+    classifier.scores.side_effect = [MemoryError(), [{"SAFE": 0.99}]]
+    req = request("text")
 
     with pytest.raises(HTTPException) as exc:
-        service.classify(request)
+        service.classify(req)
 
     assert exc.value.status_code == 503
-    assert service.classify(request).results[0].scores["SAFE"] == 0.99
+    assert service.classify(req).chunks[0].scores["SAFE"] == 0.99
 
 
 @pytest.mark.parametrize("status_code", [400, 500])
@@ -116,7 +131,8 @@ def test_classify_errors_do_not_log_input_text(
         lambda: SimpleNamespace(servable_object=service),
     )
     response = TestClient(app).post(
-        "/classify", json={"model_name": "m", "texts": [canary]}
+        "/classify",
+        json={"model_name": "m", "chunks": [{"id": "a", "text": canary}]},
     )
 
     assert response.status_code == status_code
@@ -131,66 +147,37 @@ def test_activate_matches_hf_pipeline_defaults():
     assert activate(np.array([0.0]), multi_label=False).tolist() == [0.5]
 
 
-def test_request_rejects_empty_and_oversized_batches():
+def test_request_rejects_bad_chunks():
     with pytest.raises(ValidationError):
-        ClassifyRequest(model_name="m", texts=[])
+        request()
     with pytest.raises(ValidationError):
-        ClassifyRequest(model_name="m", texts=[""])
+        request("")
     with pytest.raises(ValidationError):
-        ClassifyRequest(model_name="m", texts=["x"] * (MAX_BATCH + 1))
+        request(*["x"] * (MAX_BATCH + 1))
+    with pytest.raises(ValidationError, match="unique"):
+        ClassifyRequest(
+            model_name="m", chunks=[{"id": "a", "text": "x"}, {"id": "a", "text": "y"}]
+        )
 
 
-@pytest.mark.parametrize("n", [0, 1, 99, 100, 101, 8190, 8191, 20_000])
-def test_windows_match_reference_starts(n):
-    ids = list(range(n))
-    size, overlap = 8190, 100
-
-    got = windows(ids, size, overlap)
-
-    starts = range(0, max(n - overlap, 1), size - overlap)
-    assert got == [ids[i : i + size] for i in starts]
-    assert all(len(w) <= size for w in got)
-    assert sorted({t for w in got for t in w}) == ids
-
-
-def test_windows_keep_any_span_up_to_overlap_whole():
-    ids, size, overlap = list(range(50)), 10, 4
-    got = windows(ids, size, overlap)
-
-    for start in range(len(ids) - overlap + 1):
-        span = ids[start : start + overlap]
-        assert any(span[0] in w and span[-1] in w for w in got), span
-
-
-def test_special_tokens_finds_prefix_and_suffix():
-    tokenizer = Mock()
-    tokenizer.encode.side_effect = lambda text, add_special_tokens=True: (
-        SimpleNamespace(ids=[0, 7, 2] if add_special_tokens else [7])
-    )
-
-    assert special_tokens(tokenizer) == ([0], [2])
-
-
-def test_scores_wraps_each_window_and_takes_max_per_label(monkeypatch):
-    monkeypatch.setattr(env, "BATCH_TOKENS", 5)  # one 5-token window per batch
+def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):
+    monkeypatch.setattr(env, "BATCH_TOKENS", 6)
     clf = object.__new__(OnnxClassifier)
-    clf.prefix, clf.suffix, clf.window, clf.overlap = [0], [2], 3, 1
     seen = []
 
     def score_batch(batch):
         seen.append(batch)
-        return [
-            {"SAFE": 1 - (p := 0.9 if 30 in ids else 0.1), "INJECTION": p}
-            for ids in batch
-        ]
+        return [{"len": len(ids)} for ids in batch]
 
     clf._score_batch = score_batch
+    seqs = [[1] * 3, [1], [1] * 6, [1] * 2, [1]]
 
-    scores, n = clf.scores([10, 20, 30, 40, 50])
+    out = clf.scores(seqs)
 
-    assert seen == [[[0, 10, 20, 30, 2]], [[0, 30, 40, 50, 2]]]
-    assert n == 2
-    assert scores == pytest.approx({"SAFE": 0.1, "INJECTION": 0.9})
+    assert out == [{"len": len(s)} for s in seqs]
+    # Sorted lengths 1,1,2,3,6. Rows * longest must stay <= 6: adding the 3
+    # to [1,1,2] gives 4*3, so it starts a new batch, and 2*6 does too.
+    assert [[len(ids) for ids in b] for b in seen] == [[1, 1, 2], [3], [6]]
 
 
 def test_score_batch_pads_and_masks():

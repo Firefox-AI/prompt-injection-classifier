@@ -49,25 +49,15 @@ class OnnxClassifier:
         self.labels = {int(i): label for i, label in config.get("id2label", {}).items()}
         self.multi_label = config.get("problem_type") == "multi_label_classification"
 
-        # Special tokens around every window ([CLS] ... [SEP], <s> ... </s>).
-        self.prefix, self.suffix = special_tokens(self.tokenizer)
-        # Content tokens per window: the model's max length minus its special
-        # tokens. Tokenizers with no limit declared get 512.
-        model_max = int(
+        # Longest chunk the model takes, special tokens included. Tokenizers
+        # with no limit declared get 512.
+        max_tokens = int(
             _read_json(root / "tokenizer_config.json").get("model_max_length", 512)
         )
-        if model_max > 100_000:
-            model_max = 512
-        model_max = min(model_max, spec.window_tokens or model_max)
-        if model_max > env.BATCH_TOKENS:
+        self.max_tokens = 512 if max_tokens > 100_000 else max_tokens
+        if self.max_tokens > env.BATCH_TOKENS:
             raise ValueError(
-                f"BATCH_TOKENS must be at least {model_max} for {spec.source}"
-            )
-        self.window = model_max - len(self.prefix) - len(self.suffix)
-        self.overlap = spec.window_overlap
-        if self.overlap >= self.window:
-            raise ValueError(
-                f"window_overlap must be below {self.window} for {spec.source}"
+                f"BATCH_TOKENS must be at least {self.max_tokens} for {spec.source}"
             )
 
         provider = f"{env.DEVICE.upper()}ExecutionProvider"
@@ -89,33 +79,31 @@ class OnnxClassifier:
         self.session.disable_fallback()
         self.input_names = {i.name for i in self.session.get_inputs()}
 
-    def encode(self, text: str) -> list[int]:
-        """Content token ids, without special tokens."""
-        return self.tokenizer.encode(text, add_special_tokens=False).ids
+    def encode(self, texts: list[str]) -> list[list[int]]:
+        """Token ids per text, special tokens included."""
+        return [e.ids for e in self.tokenizer.encode_batch(texts)]
 
-    def scores(self, ids: list[int]) -> tuple[dict[str, float], int]:
-        """Score content ids window by window.
+    def scores(self, seqs: list[list[int]]) -> list[dict[str, float]]:
+        """Score every sequence, in input order. Each must fit `max_tokens`.
 
-        Returns each label's highest score across windows, and the window count.
-        For an attack label that is "the most suspicious window".
+        Sequences run shortest first, in batches of up to BATCH_TOKENS padded
+        tokens, so similar lengths share a batch and padding stays small.
         """
-        batch = [
-            self.prefix + w + self.suffix
-            for w in windows(ids, self.window, self.overlap)
-        ]
-        size = env.BATCH_TOKENS // len(batch[0])
-        per_window = [
-            s
-            for i in range(0, len(batch), size)
-            for s in self._score_batch(batch[i : i + size])
-        ]
-        return {
-            label: max(s[label] for s in per_window) for label in per_window[0]
-        }, len(per_window)
+        groups: list[list[int]] = [[]]
+        for i in sorted(range(len(seqs)), key=lambda i: len(seqs[i])):
+            # Sorted, so seqs[i] is the longest and sets the padded length.
+            if groups[-1] and (len(groups[-1]) + 1) * len(seqs[i]) > env.BATCH_TOKENS:
+                groups.append([])
+            groups[-1].append(i)
+        results: list[dict[str, float]] = [{}] * len(seqs)
+        for group in groups:
+            for i, s in zip(group, self._score_batch([seqs[i] for i in group])):
+                results[i] = s
+        return results
 
     def _score_batch(self, batch: list[list[int]]) -> list[dict[str, float]]:
-        """One forward pass over windows padded to the longest one. Padding is
-        masked out, so scores match one window at a time."""
+        """One forward pass over sequences padded to the longest one. Padding
+        is masked out, so scores match one sequence at a time."""
         input_ids = np.zeros((len(batch), max(map(len, batch))), dtype=np.int64)
         attention_mask = np.zeros_like(input_ids)
         for row, ids in enumerate(batch):
@@ -142,23 +130,6 @@ class OnnxClassifier:
             }
             for logits in np.asarray(outputs[0], dtype=np.float64)
         ]
-
-
-def windows(ids: list[int], size: int, overlap: int) -> list[list[int]]:
-    """Windows of `size` tokens, neighbours sharing `overlap`. Always at least
-    one window."""
-    starts = range(0, max(len(ids) - overlap, 1), size - overlap)
-    return [ids[i : i + size] for i in starts]
-
-
-def special_tokens(tokenizer) -> tuple[list[int], list[int]]:
-    """Ids the tokenizer adds before and after a single text."""
-    probe = tokenizer.encode("a", add_special_tokens=False).ids
-    full = tokenizer.encode("a").ids
-    for i in range(len(full) - len(probe) + 1):
-        if full[i : i + len(probe)] == probe:
-            return full[:i], full[i + len(probe) :]
-    raise ValueError("cannot locate special tokens in the tokenizer output")
 
 
 def activate(logits: np.ndarray, multi_label: bool) -> np.ndarray:
