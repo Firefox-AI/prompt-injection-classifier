@@ -14,9 +14,9 @@ ENV PYTHONPATH=/app \
 
 # Only add what ray-llm lacks, with loose specs, so vLLM's pins stay as they are.
 # onnxruntime-gpu without the [cuda,cudnn] extras: it loads the CUDA 12 and
-# cuDNN 9 wheels torch already installed. <1.28: later releases need CUDA 13.
+# cuDNN 9 wheels torch already installed. <1.27: 1.27 is built for CUDA 13.
 RUN uv pip install --system --no-cache \
-      "onnxruntime-gpu>=1.22,<1.28" \
+      "onnxruntime-gpu>=1.22,<1.27" \
       "pydantic_settings>=2.10.1" \
       fastapi \
       huggingface_hub \
