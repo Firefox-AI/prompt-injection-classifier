@@ -18,3 +18,7 @@ jobs:
       gar_name: llm-proxy-prod
       project_id: moz-fx-llm-proxy-prod-b0b8
       should_tag_latest: true
+      # The ray-llm base is ~12 GB compressed, more than ubuntu-latest has free.
+      prebuild_script: |
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+        df -h /

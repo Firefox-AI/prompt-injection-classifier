@@ -64,7 +64,7 @@ Ray Serve import path for the chart: `prompt_injection_classifier.service:deploy
 make docker-build
 ```
 
-The image is for NVIDIA GPUs (CUDA 12, `onnxruntime-gpu`). Models download from Hugging Face at startup into `HF_HOME` (`/opt/hf-cache`).
+The image is for NVIDIA GPUs (CUDA 12, `onnxruntime-gpu`). It is built on `rayproject/ray-llm`, so it can also run as the head of the shared llm-serve RayService. Models download from Hugging Face at startup into `HF_HOME` (`/opt/hf-cache`).
 
 ## Development
 

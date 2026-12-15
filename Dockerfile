@@ -1,5 +1,6 @@
-# GPU base like Spindle: CUDA runtime and the /usr/local/nvidia driver paths GKE mounts.
-FROM rayproject/ray:2.55.1-py311-gpu
+# ray-llm base: the llm-serve RayService head runs this image too, so it keeps
+# vLLM, haproxy and the same Ray. Ray version must match llm-serve rayVersion.
+FROM rayproject/ray-llm:2.55.1-py311-cu128
 
 USER root
 
@@ -11,20 +12,15 @@ ENV PYTHONPATH=/app \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# onnxruntime-gpu with its CUDA 12 + cuDNN 9 wheels (the base has CUDA 12.1 and
-# no cuDNN). <1.28: later releases need CUDA 13, Spindle runs CUDA 12 on these
-# L4 nodes. No torch.
-# Pin Ray to the chart's rayVersion and match the llm-serve head image.
-# protobuf<7: Ray 2.55 calls FieldDescriptor.label, which protobuf 7 removed.
+# Only add what ray-llm lacks, with loose specs, so vLLM's pins stay as they are.
+# onnxruntime-gpu without the [cuda,cudnn] extras: it loads the CUDA 12 and
+# cuDNN 9 wheels torch already installed. <1.28: later releases need CUDA 13.
 RUN uv pip install --system --no-cache \
-      "ray[serve]==2.55.1" \
-      "protobuf<7" \
-      "fastapi==0.133.0" \
-      "huggingface_hub>=1.0" \
-      "onnxruntime-gpu[cuda,cudnn]>=1.22,<1.28" \
-      "pydantic>=2.12,<3" \
+      "onnxruntime-gpu>=1.22,<1.28" \
       "pydantic_settings>=2.10.1" \
-      "tokenizers>=0.22"
+      fastapi \
+      huggingface_hub \
+      tokenizers
 
 # Models from MODELS download here at startup.
 ENV HF_HOME=/opt/hf-cache
