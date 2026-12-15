@@ -1,0 +1,32 @@
+name: linters and tests
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+  push:
+    branches:
+      - main
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install uv
+        run: pip install uv==0.10.8
+
+      - name: Sync dependencies
+        run: uv sync --all-groups
+
+      - name: Run linters
+        run: uv run pre-commit run --all-files --verbose
+
+      - name: Run unit tests
+        run: uv run pytest src/tests/unit -v
