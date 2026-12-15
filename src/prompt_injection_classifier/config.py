@@ -5,12 +5,13 @@ from pydantic_settings import BaseSettings
 
 
 class ModelSpec(BaseModel):
-    # Hugging Face repo id, or a local directory with the same layout.
+    # Hugging Face repo id, gs://bucket/prefix, or a local directory, all with
+    # the same layout.
     source: str
     # ONNX file inside `source`. External weights (`<onnx_file>_data`) are
     # picked up too, if the model has them.
     onnx_file: str = "onnx/model.onnx"
-    # Hugging Face branch, tag or commit. Ignored for local directories.
+    # Hugging Face branch, tag or commit. Ignored for GCS and local directories.
     revision: str | None = None
 
 

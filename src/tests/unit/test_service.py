@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,7 +10,7 @@ from pydantic import ValidationError
 from ray import serve
 
 from prompt_injection_classifier.config import env
-from prompt_injection_classifier.model import OnnxClassifier, activate
+from prompt_injection_classifier.model import OnnxClassifier, activate, download_gcs
 from prompt_injection_classifier.service import (
     MAX_BATCH,
     MAX_CHARS_PER_TOKEN,
@@ -215,3 +216,37 @@ def test_score_batch_turns_onnxruntime_oom_into_memory_error():
     clf.session.run.side_effect = Exception("other")
     with pytest.raises(Exception, match="other"):
         clf._score_batch([[1, 2]])
+
+
+def test_download_gcs_fetches_present_files_once(tmp_path, monkeypatch):
+    from google.cloud import storage
+
+    stored = {"models/m/v1/tokenizer.json": b"tok", "models/m/v1/onnx/model.onnx": b"x"}
+    fetched = []
+
+    class Blob:
+        def __init__(self, name):
+            self.name = name
+
+        def exists(self):
+            return self.name in stored
+
+        def download_to_filename(self, path):
+            fetched.append(self.name)
+            Path(path).write_bytes(stored[self.name])
+
+    client = Mock()
+    client.bucket.return_value.blob.side_effect = Blob
+    monkeypatch.setattr(storage, "Client", lambda: client)
+    monkeypatch.setenv("HF_HOME", str(tmp_path))
+    files = ["tokenizer.json", "config.json", "onnx/model.onnx"]
+
+    root = download_gcs("gs://bucket/models/m/v1/", files)
+    download_gcs("gs://bucket/models/m/v1/", files)
+
+    client.bucket.assert_called_with("bucket")
+    assert root == tmp_path / "gcs" / "bucket" / "models/m/v1"
+    assert (root / "onnx/model.onnx").read_bytes() == b"x"
+    assert not (root / "config.json").exists()
+    assert sorted(fetched) == sorted(stored)  # second call downloads nothing
+    assert not list(root.rglob("*.partial"))

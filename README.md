@@ -48,7 +48,7 @@ There is no auth. The service is meant to be reached only inside the cluster.
 Environment variables:
 
 - `MODELS`: the pool as JSON, `model_name` → model. Required. Every model is downloaded and loaded at startup.
-  - `source`: Hugging Face repo id, or a local directory with the same layout.
+  - `source`: Hugging Face repo id, `gs://bucket/prefix`, or a local directory, all with the same layout. GCS uses Application Default Credentials (Workload Identity on GKE).
   - `onnx_file`: path of the ONNX file inside `source`, default `onnx/model.onnx`. External weights (`<onnx_file>_data`) are loaded too.
   - `revision`: Hugging Face branch, tag or commit to pin. Optional.
 - `MAX_REQUEST_TOKENS`: limit on all chunks of one request together, default 131072. Longer requests get a 413.

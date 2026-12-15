@@ -11,6 +11,7 @@ requires-python = ">=3.11"
 license = { file = "LICENSE" }
 dependencies = [
     "fastapi==0.133.0",
+    "google-cloud-storage>=2.14",
     "huggingface_hub>=1.0",
     # The Ray GPU image keeps numpy 1.26: its pandas breaks on numpy 2.
     "numpy>=1.26",

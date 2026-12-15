@@ -19,6 +19,7 @@ RUN uv pip install --system --no-cache \
       "onnxruntime-gpu>=1.22,<1.27" \
       "pydantic_settings>=2.10.1" \
       fastapi \
+      google-cloud-storage \
       huggingface_hub \
       tokenizers
 

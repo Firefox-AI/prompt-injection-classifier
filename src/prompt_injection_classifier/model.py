@@ -1,6 +1,7 @@
 """ONNX text classifier: tokenizer.json + onnxruntime."""
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -9,25 +10,48 @@ from prompt_injection_classifier.config import ModelSpec, env
 
 
 def download(spec: ModelSpec) -> Path:
-    """Return the model directory, downloading from Hugging Face if needed."""
+    """Return the model directory, downloading from GCS or Hugging Face if needed."""
+    files = [
+        "tokenizer.json",
+        "tokenizer_config.json",
+        "config.json",
+        spec.onnx_file,
+        f"{spec.onnx_file}_data",
+    ]
+    if spec.source.startswith("gs://"):
+        return download_gcs(spec.source, files)
     if Path(spec.source).is_dir():
         return Path(spec.source)
 
     from huggingface_hub import snapshot_download
 
     return Path(
-        snapshot_download(
-            spec.source,
-            revision=spec.revision,
-            allow_patterns=[
-                "tokenizer.json",
-                "tokenizer_config.json",
-                "config.json",
-                spec.onnx_file,
-                f"{spec.onnx_file}_data",
-            ],
-        )
+        snapshot_download(spec.source, revision=spec.revision, allow_patterns=files)
     )
+
+
+def download_gcs(uri: str, files: list[str]) -> Path:
+    """Download `files` under gs://bucket/prefix into the cache, skipping
+    the ones the prefix doesn't have. Auth: Application Default Credentials."""
+    from google.cloud import storage
+
+    bucket_name, _, prefix = uri.removeprefix("gs://").partition("/")
+    prefix = prefix.strip("/")
+    cache = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface"))
+    root = cache / "gcs" / bucket_name / prefix
+    bucket = storage.Client().bucket(bucket_name)
+    for name in files:
+        target = root / name
+        blob = bucket.blob(f"{prefix}/{name}" if prefix else name)
+        if target.is_file() or not blob.exists():
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        # Rename at the end, so a crash mid-download never leaves a file
+        # that a restarted replica would take as complete.
+        partial = target.with_name(f"{target.name}.partial")
+        blob.download_to_filename(str(partial))
+        partial.rename(target)
+    return root
 
 
 def _read_json(path: Path) -> dict:
