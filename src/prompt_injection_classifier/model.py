@@ -89,10 +89,6 @@ class OnnxClassifier:
             _read_json(root / "tokenizer_config.json").get("model_max_length", 512)
         )
         self.max_tokens = 512 if max_tokens > 100_000 else max_tokens
-        if self.max_tokens > env.BATCH_TOKENS:
-            raise ValueError(
-                f"BATCH_TOKENS must be at least {self.max_tokens} for {spec.source}"
-            )
 
         provider = f"{env.DEVICE.upper()}ExecutionProvider"
         if env.DEVICE == "cuda":

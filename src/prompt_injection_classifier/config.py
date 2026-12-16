@@ -28,6 +28,7 @@ class Env(BaseSettings):
     MAX_REQUEST_TOKENS: PositiveInt = 131_072
     # Chunks of one request are scored in batches of up to this many padded
     # tokens. Bounds GPU memory: attention memory grows with batch * length^2.
+    # A longer chunk runs alone.
     BATCH_TOKENS: PositiveInt = 16_384
     # cuda: onnxruntime CUDA provider, the Ray actor asks for one GPU, startup
     # fails without one. cpu: local runs and tests.

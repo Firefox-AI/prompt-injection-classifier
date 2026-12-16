@@ -172,14 +172,15 @@ def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):
         return [{"len": len(ids)} for ids in batch]
 
     clf._score_batch = score_batch
-    seqs = [[1] * 3, [1], [1] * 6, [1] * 2, [1]]
+    seqs = [[1] * 3, [1], [1] * 8, [1] * 6, [1] * 2, [1]]
 
     out = clf.scores(seqs)
 
     assert out == [{"len": len(s)} for s in seqs]
     # Sorted lengths 1,1,2,3,6. Rows * longest must stay <= 6: adding the 3
-    # to [1,1,2] gives 4*3, so it starts a new batch, and 2*6 does too.
-    assert [[len(ids) for ids in b] for b in seen] == [[1, 1, 2], [3], [6]]
+    # to [1,1,2] gives 4*3, so it starts a new batch, and 2*6 does too. The 8
+    # is over the limit on its own, so it runs alone.
+    assert [[len(ids) for ids in b] for b in seen] == [[1, 1, 2], [3], [6], [8]]
 
 
 def test_score_batch_pads_and_masks():
