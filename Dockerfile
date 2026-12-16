@@ -22,6 +22,10 @@ RUN uv pip install --system --no-cache \
       google-cloud-storage \
       huggingface_hub \
       tokenizers
+# TensorRT for models with "tensorrt": true. ~6 GB. 10.16 is what the L4 bench
+# ran with onnxruntime-gpu 1.26.
+RUN uv pip install --system --no-cache --extra-index-url https://pypi.nvidia.com \
+      "tensorrt-cu12-libs==10.16.*"
 
 # Models from MODELS download here at startup.
 ENV HF_HOME=/opt/hf-cache

@@ -17,6 +17,11 @@ _inference_threads = ThreadPoolExecutor(env.INFERENCE_THREADS)
 # onnxruntime errors that mean the GPU is out of memory or broken, not that the
 # input is bad.
 GPU_ERRORS = ("Failed to allocate memory", "CUDA failure", "CUBLAS", "CUDNN")
+# TensorRT engines are built for a fixed range of shapes: up to this many
+# tokens per chunk (the 1024-token windows the models are trained on) and
+# TENSORRT_MAX_ROWS chunks per batch.
+TENSORRT_MAX_TOKENS = 1024
+TENSORRT_MAX_ROWS = 8
 
 
 def download(spec: ModelSpec) -> Path:
@@ -69,6 +74,9 @@ def _read_json(path: Path) -> dict:
 
 
 class OnnxClassifier:
+    # Most chunks per batch, None for no limit.
+    max_rows: int | None = None
+
     def __init__(self, spec: ModelSpec) -> None:
         import onnxruntime as ort
         from tokenizers import Tokenizer
@@ -103,10 +111,16 @@ class OnnxClassifier:
             if env.DEVICE == "cuda"
             else {}
         )
+        providers = [(provider, provider_options)]
+        if spec.tensorrt:
+            if env.DEVICE != "cuda":
+                raise ValueError(f"tensorrt needs DEVICE=cuda for {spec.source}")
+            self.max_tokens = min(self.max_tokens, TENSORRT_MAX_TOKENS)
+            self.max_rows = TENSORRT_MAX_ROWS
+            provider = "TensorrtExecutionProvider"
+            providers.insert(0, (provider, self._tensorrt_options(root, spec)))
         self.session = ort.InferenceSession(
-            str(root / spec.onnx_file),
-            options,
-            providers=[(provider, provider_options)],
+            str(root / spec.onnx_file), options, providers=providers
         )
         # onnxruntime falls back to CPU silently when CUDA is missing. Fail
         # instead: a GPU deployment running on CPU is ~50x slower.
@@ -116,6 +130,41 @@ class OnnxClassifier:
         # and stays there. Raise instead.
         self.session.disable_fallback()
         self.input_names = {i.name for i in self.session.get_inputs()}
+        if spec.tensorrt:
+            # The first run builds the engine, so do it before taking requests.
+            self._score_batch([[0] * 8])
+
+    def _tensorrt_options(self, root: Path, spec: ModelSpec) -> dict:
+        import importlib
+
+        import onnxruntime as ort
+
+        # The tensorrt-cu12-libs wheel loads libnvinfer on import, where
+        # onnxruntime's TensorRT provider finds it.
+        importlib.import_module("tensorrt_libs")
+        # Every input needs a shape range, so read their names first.
+        names = [
+            i.name
+            for i in ort.InferenceSession(
+                str(root / spec.onnx_file), providers=["CPUExecutionProvider"]
+            ).get_inputs()
+        ]
+
+        def shapes(rows: int, tokens: int) -> str:
+            return ",".join(f"{n}:{rows}x{tokens}" for n in names)
+
+        cache = str(root / "tensorrt")
+        return {
+            "trt_fp16_enable": True,
+            "trt_engine_cache_enable": True,
+            "trt_engine_cache_path": cache,
+            "trt_timing_cache_enable": True,
+            "trt_timing_cache_path": cache,
+            "trt_profile_min_shapes": shapes(1, 1),
+            # Full windows, one per batch, are the common case.
+            "trt_profile_opt_shapes": shapes(1, self.max_tokens),
+            "trt_profile_max_shapes": shapes(TENSORRT_MAX_ROWS, self.max_tokens),
+        }
 
     def encode(self, texts: list[str]) -> list[list[int]]:
         """Token ids per text, special tokens included."""
@@ -130,7 +179,11 @@ class OnnxClassifier:
         groups: list[list[int]] = [[]]
         for i in sorted(range(len(seqs)), key=lambda i: len(seqs[i])):
             # Sorted, so seqs[i] is the longest and sets the padded length.
-            if groups[-1] and (len(groups[-1]) + 1) * len(seqs[i]) > env.BATCH_TOKENS:
+            group = groups[-1]
+            if group and (
+                (len(group) + 1) * len(seqs[i]) > env.BATCH_TOKENS
+                or len(group) == self.max_rows
+            ):
                 groups.append([])
             groups[-1].append(i)
         results: list[dict[str, float]] = [{}] * len(seqs)

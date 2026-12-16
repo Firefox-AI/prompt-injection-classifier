@@ -13,6 +13,9 @@ class ModelSpec(BaseModel):
     onnx_file: str = "onnx/model.onnx"
     # Hugging Face branch, tag or commit. Ignored for GCS and local directories.
     revision: str | None = None
+    # Run on TensorRT in fp16 (cuda only), ~1.9x the CUDA provider on L4. The
+    # engine builds at startup, ~1 min, and chunks are capped at 1024 tokens.
+    tensorrt: bool = False
 
 
 class Env(BaseSettings):

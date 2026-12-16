@@ -183,6 +183,18 @@ def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):
     assert [[len(ids) for ids in b] for b in seen] == [[1, 1, 2], [3], [6], [8]]
 
 
+def test_scores_caps_rows_per_batch(monkeypatch):
+    monkeypatch.setattr(env, "BATCH_TOKENS", 100)
+    clf = object.__new__(OnnxClassifier)
+    clf.max_rows = 2
+    seen = []
+    clf._score_batch = lambda batch: seen.append(batch) or [{} for _ in batch]
+
+    clf.scores([[1]] * 5)
+
+    assert [len(b) for b in seen] == [2, 2, 1]
+
+
 def test_score_batch_pads_and_masks():
     clf = object.__new__(OnnxClassifier)
     clf.labels, clf.multi_label = {0: "SAFE", 1: "INJECTION"}, False
