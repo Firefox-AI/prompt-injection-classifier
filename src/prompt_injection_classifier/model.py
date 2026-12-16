@@ -2,11 +2,21 @@
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
 
 from prompt_injection_classifier.config import ModelSpec, env
+
+# Every session.run goes through these threads. onnxruntime's CUDA provider
+# keeps cuBLAS/cuDNN handles and workspace per calling thread and never frees
+# them, so running on Serve's request threads (up to ~40) fills the GPU, and
+# then every new thread fails in cublasCreate until the replica restarts.
+_inference_threads = ThreadPoolExecutor(env.INFERENCE_THREADS)
+# onnxruntime errors that mean the GPU is out of memory or broken, not that the
+# input is bad.
+GPU_ERRORS = ("Failed to allocate memory", "CUDA failure", "CUBLAS", "CUDNN")
 
 
 def download(spec: ModelSpec) -> Path:
@@ -91,8 +101,16 @@ class OnnxClassifier:
         options = ort.SessionOptions()  # ty: ignore [possibly-missing-attribute]
         options.intra_op_num_threads = env.INTRA_OP_THREADS
         options.inter_op_num_threads = 1
+        # The arena grows by what a run asks for, not to the next power of two.
+        provider_options = (
+            {"arena_extend_strategy": "kSameAsRequested"}
+            if env.DEVICE == "cuda"
+            else {}
+        )
         self.session = ort.InferenceSession(
-            str(root / spec.onnx_file), options, providers=[provider]
+            str(root / spec.onnx_file),
+            options,
+            providers=[(provider, provider_options)],
         )
         # onnxruntime falls back to CPU silently when CUDA is missing. Fail
         # instead: a GPU deployment running on CPU is ~50x slower.
@@ -138,13 +156,12 @@ class OnnxClassifier:
             "attention_mask": attention_mask,
             "token_type_ids": np.zeros_like(input_ids),
         }
+        feed = {k: v for k, v in inputs.items() if k in self.input_names}
         try:
-            outputs = self.session.run(
-                None, {k: v for k, v in inputs.items() if k in self.input_names}
-            )
+            outputs = _inference_threads.submit(self.session.run, None, feed).result()
         except Exception as exc:
-            # onnxruntime reports allocation failures as a generic RuntimeException.
-            if "Failed to allocate memory" in str(exc):
+            # onnxruntime reports GPU failures as generic exceptions.
+            if any(e in str(exc) for e in GPU_ERRORS):
                 raise MemoryError from None
             raise
         return [

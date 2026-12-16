@@ -1,3 +1,4 @@
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -188,7 +189,7 @@ def test_score_batch_pads_and_masks():
     fed = {}
 
     def run(_, inputs):
-        fed.update(inputs)
+        fed.update(inputs, thread=threading.current_thread().name)
         return [np.array([[0.0, 0.0], [0.0, np.log(3)]])]
 
     clf.session = Mock(run=run)
@@ -197,6 +198,8 @@ def test_score_batch_pads_and_masks():
 
     assert fed["input_ids"].tolist() == [[5, 6, 7], [8, 0, 0]]
     assert fed["attention_mask"].tolist() == [[1, 1, 1], [1, 0, 0]]
+    # Runs on the shared inference threads, never on the caller's thread.
+    assert fed.pop("thread") != threading.current_thread().name
     assert set(fed) == {"input_ids", "attention_mask"}
     assert out == [
         pytest.approx({"SAFE": 0.5, "INJECTION": 0.5}),
@@ -210,6 +213,12 @@ def test_score_batch_turns_onnxruntime_oom_into_memory_error():
     oom = "[ONNXRuntimeError] : 6 : RUNTIME_EXCEPTION : Failed to allocate memory"
     clf.session = Mock(run=Mock(side_effect=Exception(oom)))
 
+    with pytest.raises(MemoryError):
+        clf._score_batch([[1, 2]])
+
+    clf.session.run.side_effect = Exception(
+        "CUDA failure 3: cublasCreate(&cublas_handle_)"
+    )
     with pytest.raises(MemoryError):
         clf._score_batch([[1, 2]])
 

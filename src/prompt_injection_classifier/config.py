@@ -34,6 +34,9 @@ class Env(BaseSettings):
     DEVICE: Literal["cuda", "cpu"] = "cuda"
     # onnxruntime CPU threads per model, also the Ray actor's num_cpus.
     INTRA_OP_THREADS: PositiveInt = 2
+    # Threads that run inference, shared by all models. Caps concurrent GPU
+    # calls and the per-thread CUDA state onnxruntime keeps.
+    INFERENCE_THREADS: PositiveInt = 4
 
 
 env = Env()
