@@ -2,6 +2,8 @@
 
 import json
 import os
+import re
+from bisect import bisect_left
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -18,10 +20,12 @@ _inference_threads = ThreadPoolExecutor(env.INFERENCE_THREADS)
 # input is bad.
 GPU_ERRORS = ("Failed to allocate memory", "CUDA failure", "CUBLAS", "CUDNN")
 # TensorRT engines are built for a fixed range of shapes: up to this many
-# tokens per chunk (the 1024-token windows the models are trained on) and
-# TENSORRT_MAX_ROWS chunks per batch.
+# tokens per window (the 1024-token windows the models are trained on) and
+# TENSORRT_MAX_ROWS windows per batch.
 TENSORRT_MAX_TOKENS = 1024
 TENSORRT_MAX_ROWS = 8
+# Characters that take two UTF-16 code units in a JS string.
+ASTRAL = re.compile("[\U00010000-\U0010ffff]")
 
 
 def download(spec: ModelSpec) -> Path:
@@ -74,7 +78,7 @@ def _read_json(path: Path) -> dict:
 
 
 class OnnxClassifier:
-    # Most chunks per batch, None for no limit.
+    # Most windows per batch, None for no limit.
     max_rows: int | None = None
 
     def __init__(self, spec: ModelSpec) -> None:
@@ -91,7 +95,7 @@ class OnnxClassifier:
         self.labels = {int(i): label for i, label in config.get("id2label", {}).items()}
         self.multi_label = config.get("problem_type") == "multi_label_classification"
 
-        # Longest chunk the model takes, special tokens included. Tokenizers
+        # Longest window the model takes, special tokens included. Tokenizers
         # with no limit declared get 512.
         max_tokens = int(
             _read_json(root / "tokenizer_config.json").get("model_max_length", 512)
@@ -130,6 +134,11 @@ class OnnxClassifier:
         # and stays there. Raise instead.
         self.session.disable_fallback()
         self.input_names = {i.name for i in self.session.get_inputs()}
+        # Special tokens around one sequence, e.g. [CLS] ... [SEP].
+        plain = self.tokenizer.encode("a", add_special_tokens=False).ids
+        full = self.tokenizer.encode("a").ids
+        start = next(i for i in range(len(full)) if full[i : i + len(plain)] == plain)
+        self.prefix, self.suffix = full[:start], full[start + len(plain) :]
         if spec.tensorrt:
             # The first run builds the engine, so do it before taking requests.
             self._score_batch([[0] * 8])
@@ -166,9 +175,36 @@ class OnnxClassifier:
             "trt_profile_max_shapes": shapes(TENSORRT_MAX_ROWS, self.max_tokens),
         }
 
-    def encode(self, texts: list[str]) -> list[list[int]]:
-        """Token ids per text, special tokens included."""
-        return [e.ids for e in self.tokenizer.encode_batch(texts)]
+    @property
+    def window_body(self) -> int:
+        """Text tokens per window, special tokens excluded."""
+        return self.max_tokens - len(self.prefix) - len(self.suffix)
+
+    def windows(self, text: str, overlap: int) -> list[tuple[int, int, list[int]]]:
+        """Split `text` into windows of up to `max_tokens` tokens, each sharing
+        `overlap` tokens with the one before. Returns (start, end, ids) per
+        window, with [start, end) in UTF-16 code units, as JS String.slice takes.
+        """
+        enc = self.tokenizer.encode(text, add_special_tokens=False)
+        ids, offsets = enc.ids, enc.offsets
+        # Offsets count code points. A JS string counts astral characters twice.
+        astral = [m.start() for m in ASTRAL.finditer(text)]
+        out = []
+        first = 0
+        while first < len(ids):
+            last = min(first + self.window_body, len(ids))
+            start, end = offsets[first][0], offsets[last - 1][1]
+            out.append(
+                (
+                    start + bisect_left(astral, start),
+                    end + bisect_left(astral, end),
+                    self.prefix + ids[first:last] + self.suffix,
+                )
+            )
+            if last == len(ids):
+                break
+            first = last - overlap
+        return out
 
     def scores(self, seqs: list[list[int]]) -> list[dict[str, float]]:
         """Score every sequence, in input order. Each must fit `max_tokens`.

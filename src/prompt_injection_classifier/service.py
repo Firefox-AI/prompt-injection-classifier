@@ -6,10 +6,11 @@ Loads every model in `env.MODELS` and picks one per request by the
 """
 
 import logging
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field
 from ray import serve
 from ray.serve.schema import LoggingConfig
 
@@ -21,37 +22,28 @@ app = FastAPI(title="prompt-injection-classifier")
 _log = logging.getLogger(__name__)
 
 OOM_DETAIL = "Classifier is temporarily out of memory. Please try again later."
-MAX_BATCH = 64
 # Generous upper bound, used to reject huge bodies before tokenizing them.
 MAX_CHARS_PER_TOKEN = 10
 
 
-class Chunk(BaseModel):
-    id: str = Field(..., min_length=1)
-    text: str = Field(..., min_length=1)
-
-
 class ClassifyRequest(BaseModel):
     model_name: str = Field(..., min_length=1)
-    chunks: list[Chunk] = Field(..., min_length=1, max_length=MAX_BATCH)
-
-    @field_validator("chunks")
-    @classmethod
-    def unique_ids(cls, chunks: list[Chunk]) -> list[Chunk]:
-        if len({c.id for c in chunks}) < len(chunks):
-            raise ValueError("chunk ids must be unique")
-        return chunks
+    text: str = Field(..., min_length=1)
+    # Tokens each window shares with the one before.
+    overlap: int = Field(128, ge=0)
 
 
-class ChunkResult(BaseModel):
-    id: str
-    scores: dict[str, float]
+class Window(BaseModel):
+    start: int
+    end: int
     tokens: int
+    scores: dict[str, float]
 
 
 class ClassifyResponse(BaseModel):
     model_name: str
-    chunks: list[ChunkResult]
+    offset_unit: Literal["utf-16"] = "utf-16"
+    windows: list[Window]
 
 
 # Error logs never include exception text, because it can carry the user's input.
@@ -93,50 +85,47 @@ class ClassifierService:
         "/classify",
         responses={
             400: {"description": "Unknown model_name"},
-            413: {
-                "description": "A chunk is over the model max length, or all chunks over MAX_REQUEST_TOKENS"
-            },
+            413: {"description": "Windows over MAX_REQUEST_TOKENS in total"},
+            422: {"description": "Invalid body, or overlap too large for the model"},
             503: {"description": "Insufficient memory for inference"},
         },
     )
     def classify(self, req: ClassifyRequest) -> ClassifyResponse:
-        """Score each chunk with the model named by the `model_name` alias.
+        """Split `text` into overlapping windows the model fits and score each.
 
-        Chunks come back in request order, each with its `id` and every label
-        of the model with its score.
+        Windows come back in text order, each with its [start, end) in UTF-16
+        code units (`text.slice(start, end)` in JS) and every label of the
+        model with its score. The caller aggregates them.
         """
         classifier = self.classifiers.get(req.model_name)
         if classifier is None:
             raise HTTPException(
                 400, f"Unknown model_name. Available: {', '.join(self.classifiers)}"
             )
+        body = classifier.window_body
+        if req.overlap >= body:
+            raise HTTPException(
+                422, f"overlap must be below {body} for {req.model_name}."
+            )
 
         limit = config.env.MAX_REQUEST_TOKENS
-        too_long = HTTPException(413, f"chunks have more than {limit} tokens in total.")
-        texts = [c.text for c in req.chunks]
-        if sum(map(len, texts)) > limit * MAX_CHARS_PER_TOKEN:
+        too_long = HTTPException(413, f"text needs more than {limit} tokens.")
+        if len(req.text) > limit * MAX_CHARS_PER_TOKEN:
             raise too_long
-        encoded = classifier.encode(texts)
-        if sum(map(len, encoded)) > limit:
+        windows = classifier.windows(req.text, req.overlap)
+        if sum(len(ids) for _, _, ids in windows) > limit:
             raise too_long
-        for chunk, ids in zip(req.chunks, encoded):
-            if len(ids) > classifier.max_tokens:
-                raise HTTPException(
-                    413,
-                    f"chunk {chunk.id!r} has {len(ids)} tokens, "
-                    f"{req.model_name} takes up to {classifier.max_tokens}.",
-                )
 
         try:
-            scores = classifier.scores(encoded)
+            scores = classifier.scores([ids for _, _, ids in windows])
         except MemoryError:
             raise HTTPException(503, OOM_DETAIL) from None
 
         return ClassifyResponse(
             model_name=req.model_name,
-            chunks=[
-                ChunkResult(id=c.id, scores=s, tokens=len(ids))
-                for c, ids, s in zip(req.chunks, encoded, scores)
+            windows=[
+                Window(start=start, end=end, tokens=len(ids), scores=s)
+                for (start, end, ids), s in zip(windows, scores)
             ],
         )
 

@@ -13,7 +13,6 @@ from ray import serve
 from prompt_injection_classifier.config import env
 from prompt_injection_classifier.model import OnnxClassifier, activate, download_gcs
 from prompt_injection_classifier.service import (
-    MAX_BATCH,
     MAX_CHARS_PER_TOKEN,
     ClassifierService,
     ClassifyRequest,
@@ -23,8 +22,8 @@ from prompt_injection_classifier.service import (
 
 @pytest.fixture
 def classifier():
-    classifier = Mock(max_tokens=8)
-    classifier.encode.side_effect = lambda texts: [[1, 2, 3] for _ in texts]
+    classifier = Mock(window_body=1022)
+    classifier.windows.side_effect = lambda text, overlap: [(0, len(text), [1, 2, 3])]
     classifier.scores.side_effect = lambda seqs: [
         {"SAFE": 0.03, "INJECTION": 0.97} for _ in seqs
     ]
@@ -39,82 +38,77 @@ def service(classifier):
     return service
 
 
-def request(*texts, model_name="m"):
-    return ClassifyRequest(
-        model_name=model_name,
-        chunks=[{"id": f"c{i}", "text": t} for i, t in enumerate(texts)],
-    )
+def request(text="hi", model_name="m", **kw):
+    return ClassifyRequest(model_name=model_name, text=text, **kw)
 
 
-def test_classify_returns_scores_per_chunk_id(service, classifier):
-    classifier.encode.side_effect = None
-    classifier.encode.return_value = [[1], [1, 2, 3]]
-    response = service.classify(request("a", "b c"))
+def test_classify_returns_scores_per_window(service, classifier):
+    classifier.windows.side_effect = None
+    classifier.windows.return_value = [(0, 5, [1]), (3, 9, [1, 2, 3])]
+    response = service.classify(request("a b c d", overlap=2))
 
     scores = {"SAFE": 0.03, "INJECTION": 0.97}
     assert response.model_dump() == {
         "model_name": "m",
-        "chunks": [
-            {"id": "c0", "scores": scores, "tokens": 1},
-            {"id": "c1", "scores": scores, "tokens": 3},
+        "offset_unit": "utf-16",
+        "windows": [
+            {"start": 0, "end": 5, "tokens": 1, "scores": scores},
+            {"start": 3, "end": 9, "tokens": 3, "scores": scores},
         ],
     }
+    classifier.windows.assert_called_once_with("a b c d", 2)
     classifier.scores.assert_called_once_with([[1], [1, 2, 3]])
 
 
 def test_classify_rejects_unknown_model_name(service, classifier):
     with pytest.raises(HTTPException) as exc:
-        service.classify(request("hi", model_name="nope"))
+        service.classify(request(model_name="nope"))
 
     assert exc.value.status_code == 400
     assert "Available: m" in exc.value.detail
     classifier.scores.assert_not_called()
 
 
+def test_classify_rejects_overlap_of_a_whole_window(service, classifier):
+    with pytest.raises(HTTPException) as exc:
+        service.classify(request(overlap=1022))
+
+    assert exc.value.status_code == 422
+    classifier.windows.assert_not_called()
+
+
 def test_classify_caps_total_tokens_before_any_inference(
     service, classifier, monkeypatch
 ):
     monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
-    classifier.encode.side_effect = lambda texts: [[1, 2] for _ in texts]
+    classifier.windows.side_effect = lambda text, overlap: [(0, 1, [1, 2])] * 2
 
-    with pytest.raises(HTTPException) as exc:  # each fits, together not
-        service.classify(request("ab", "cd"))
-
-    assert exc.value.status_code == 413
-    classifier.scores.assert_not_called()
-
-
-def test_classify_rejects_chunk_over_model_max(service, classifier):
-    classifier.encode.side_effect = lambda texts: [[1] * len(t) for t in texts]
-
-    with pytest.raises(HTTPException) as exc:
-        service.classify(request("ok", "x" * 9))
+    with pytest.raises(HTTPException) as exc:  # each window fits, together not
+        service.classify(request())
 
     assert exc.value.status_code == 413
-    assert "'c1' has 9 tokens" in exc.value.detail
     classifier.scores.assert_not_called()
 
 
 def test_classify_rejects_huge_text_before_tokenizing(service, classifier, monkeypatch):
     monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
-    text = "x" * (3 * MAX_CHARS_PER_TOKEN + 1)
 
     with pytest.raises(HTTPException) as exc:
-        service.classify(request(text))
+        service.classify(request("x" * (3 * MAX_CHARS_PER_TOKEN + 1)))
 
     assert exc.value.status_code == 413
-    classifier.encode.assert_not_called()
+    classifier.windows.assert_not_called()
 
 
 def test_classify_returns_503_on_oom_and_recovers(service, classifier):
     classifier.scores.side_effect = [MemoryError(), [{"SAFE": 0.99}]]
-    req = request("text")
+    req = request()
 
     with pytest.raises(HTTPException) as exc:
         service.classify(req)
 
     assert exc.value.status_code == 503
-    assert service.classify(req).chunks[0].scores["SAFE"] == 0.99
+    assert service.classify(req).windows[0].scores["SAFE"] == 0.99
 
 
 @pytest.mark.parametrize("status_code", [400, 500])
@@ -134,7 +128,7 @@ def test_classify_errors_do_not_log_input_text(
     )
     response = TestClient(app).post(
         "/classify",
-        json={"model_name": "m", "chunks": [{"id": "a", "text": canary}]},
+        json={"model_name": "m", "text": canary},
     )
 
     assert response.status_code == status_code
@@ -149,17 +143,46 @@ def test_activate_matches_hf_pipeline_defaults():
     assert activate(np.array([0.0]), multi_label=False).tolist() == [0.5]
 
 
-def test_request_rejects_bad_chunks():
-    with pytest.raises(ValidationError):
-        request()
+def test_request_rejects_bad_body():
     with pytest.raises(ValidationError):
         request("")
     with pytest.raises(ValidationError):
-        request(*["x"] * (MAX_BATCH + 1))
-    with pytest.raises(ValidationError, match="unique"):
-        ClassifyRequest(
-            model_name="m", chunks=[{"id": "a", "text": "x"}, {"id": "a", "text": "y"}]
-        )
+        request(overlap=-1)
+
+
+def word_classifier(max_tokens):
+    """A real tokenizer: one token per word, wrapped in [CLS] ... [SEP]."""
+    from tokenizers import Tokenizer, models, pre_tokenizers, processors
+
+    words = ["[UNK]", "[CLS]", "[SEP]", "a", "b", "c", "d", "e", "😀"]
+    tok = Tokenizer(models.WordLevel({w: i for i, w in enumerate(words)}, "[UNK]"))
+    tok.pre_tokenizer = pre_tokenizers.WhitespaceSplit()
+    tok.post_processor = processors.TemplateProcessing(
+        single="[CLS] $A [SEP]", special_tokens=[("[CLS]", 1), ("[SEP]", 2)]
+    )
+    clf = object.__new__(OnnxClassifier)
+    clf.tokenizer, clf.max_tokens, clf.prefix, clf.suffix = tok, max_tokens, [1], [2]
+    return clf
+
+
+def test_windows_overlap_and_slice_like_js():
+    clf = word_classifier(max_tokens=5)  # 3 words per window
+    text = "a 😀 b c d e"
+
+    windows = clf.windows(text, overlap=1)
+
+    # JS String.slice counts 😀 as two code units.
+    def js_slice(start, end):
+        return text.encode("utf-16-le")[2 * start : 2 * end].decode("utf-16-le")
+
+    assert [js_slice(s, e) for s, e, _ in windows] == ["a 😀 b", "b c d", "d e"]
+    assert [ids for _, _, ids in windows] == [
+        [1, 3, 8, 4, 2],
+        [1, 4, 5, 6, 2],
+        [1, 6, 7, 2],
+    ]
+    assert clf.windows(text, overlap=0)[1][2] == [1, 5, 6, 7, 2]
+    assert clf.windows("   ", overlap=0) == []
 
 
 def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):
