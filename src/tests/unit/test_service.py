@@ -22,8 +22,11 @@ from prompt_injection_classifier.service import (
 
 @pytest.fixture
 def classifier():
-    classifier = Mock(window_body=1022)
-    classifier.windows.side_effect = lambda text, overlap: [(0, len(text), [1, 2, 3])]
+    classifier = Mock(max_tokens=2048)
+    classifier.window_body.side_effect = lambda window: window - 2
+    classifier.windows.side_effect = lambda text, overlap, window: [
+        (0, len(text), [1, 2, 3])
+    ]
     classifier.scores.side_effect = lambda seqs: [
         {"SAFE": 0.03, "INJECTION": 0.97} for _ in seqs
     ]
@@ -56,7 +59,7 @@ def test_classify_returns_scores_per_window(service, classifier):
             {"start": 3, "end": 9, "tokens": 3, "scores": scores},
         ],
     }
-    classifier.windows.assert_called_once_with("a b c d", 2)
+    classifier.windows.assert_called_once_with("a b c d", 2, 1024)
     classifier.scores.assert_called_once_with([[1], [1, 2, 3]])
 
 
@@ -71,17 +74,31 @@ def test_classify_rejects_unknown_model_name(service, classifier):
 
 def test_classify_rejects_overlap_of_a_whole_window(service, classifier):
     with pytest.raises(HTTPException) as exc:
-        service.classify(request(overlap=1022))
+        service.classify(request(overlap=1022))  # 1024 default window
 
     assert exc.value.status_code == 422
     classifier.windows.assert_not_called()
+
+
+def test_classify_takes_window_up_to_model_max(service, classifier):
+    service.classify(request(window=256, overlap=64))
+    classifier.windows.assert_called_once_with("hi", 64, 256)
+
+    classifier.max_tokens = 512
+    service.classify(request())
+    classifier.windows.assert_called_with("hi", 128, 512)
+
+    for window, overlap in [(513, 0), (256, 254), (2, 0)]:
+        with pytest.raises(HTTPException) as exc:
+            service.classify(request(window=window, overlap=overlap))
+        assert exc.value.status_code == 422
 
 
 def test_classify_caps_total_tokens_before_any_inference(
     service, classifier, monkeypatch
 ):
     monkeypatch.setattr(env, "MAX_REQUEST_TOKENS", 3)
-    classifier.windows.side_effect = lambda text, overlap: [(0, 1, [1, 2])] * 2
+    classifier.windows.side_effect = lambda text, overlap, window: [(0, 1, [1, 2])] * 2
 
     with pytest.raises(HTTPException) as exc:  # each window fits, together not
         service.classify(request())
@@ -148,6 +165,8 @@ def test_request_rejects_bad_body():
         request("")
     with pytest.raises(ValidationError):
         request(overlap=-1)
+    with pytest.raises(ValidationError):
+        request(window=0)
 
 
 def word_classifier(max_tokens):
@@ -169,7 +188,7 @@ def test_windows_overlap_and_slice_like_js():
     clf = word_classifier(max_tokens=5)  # 3 words per window
     text = "a 😀 b c d e"
 
-    windows = clf.windows(text, overlap=1)
+    windows = clf.windows(text, overlap=1, window=5)
 
     # JS String.slice counts 😀 as two code units.
     def js_slice(start, end):
@@ -181,8 +200,13 @@ def test_windows_overlap_and_slice_like_js():
         [1, 4, 5, 6, 2],
         [1, 6, 7, 2],
     ]
-    assert clf.windows(text, overlap=0)[1][2] == [1, 5, 6, 7, 2]
-    assert clf.windows("   ", overlap=0) == []
+    assert clf.windows(text, overlap=0, window=5)[1][2] == [1, 5, 6, 7, 2]
+    assert clf.windows("   ", overlap=0, window=5) == []
+    assert [ids for _, _, ids in clf.windows("a b c", overlap=0, window=3)] == [
+        [1, 3, 2],
+        [1, 4, 2],
+        [1, 5, 2],
+    ]
 
 
 def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):

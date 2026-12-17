@@ -2,6 +2,8 @@
 
 Ray Serve app for ONNX text classification. It serves the pool of models set in `MODELS` and picks one per request by the `model_name` alias.
 
+API docs: https://firefox-ai.github.io/prompt-injection-classifier/ (run `make docs` after an API change).
+
 ## Run locally
 
 ```bash
@@ -24,7 +26,7 @@ curl -s localhost:8000/classify -H "content-type: application/json" \
 }
 ```
 
-The client sends a text of any length, up to `MAX_REQUEST_TOKENS`. The server splits it into windows of up to the model's max length (`model_max_length` in its `tokenizer_config.json`, 512 if unset), each sharing `overlap` tokens with the one before (default 128), and scores every window.
+The client sends a text of any length, up to `MAX_REQUEST_TOKENS`. The server splits it into windows of up to `window` tokens, special tokens included, each sharing `overlap` tokens with the one before (default 128), and scores every window. `window` is optional and defaults to 1024. It can't go over the model's max length (`model_max_length` in its `tokenizer_config.json`, 512 if unset), and the default is capped at that max. E.g. a 512 window on a BERT-style model holds 510 text tokens plus `[CLS]` and `[SEP]`, and with overlap 128 a new window starts every 382 tokens.
 
 - `windows` are in text order. `[start, end)` is the window's span in UTF-16 code units, so `text.slice(start, end)` in JS gives the window's text. Emoji and other astral characters count as 2.
 - `tokens` is the window length, special tokens included.
@@ -39,7 +41,7 @@ Errors:
 
 - 400: unknown `model_name`.
 - 413: all windows together, overlap included, are over `MAX_REQUEST_TOKENS`.
-- 422: invalid body, including an `overlap` of a whole window or more.
+- 422: invalid body, a `window` over the model's max length, or an `overlap` of a whole window's text or more.
 - 503: inference ran out of memory.
 
 There is no auth. The service is meant to be reached only inside the cluster.

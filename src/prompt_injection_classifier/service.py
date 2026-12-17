@@ -18,32 +18,52 @@ from ray.serve.schema import LoggingConfig
 # copy of its globals, and tests patch config.env.
 from prompt_injection_classifier import config
 
-app = FastAPI(title="prompt-injection-classifier")
+app = FastAPI(
+    title="prompt-injection-classifier",
+    description=(
+        "Scores text with ONNX text classifiers, such as prompt injection detectors. "
+        "Reachable only inside the cluster, with no auth."
+    ),
+)
 _log = logging.getLogger(__name__)
 
 OOM_DETAIL = "Classifier is temporarily out of memory. Please try again later."
+DEFAULT_WINDOW = 1024
 # Generous upper bound, used to reject huge bodies before tokenizing them.
 MAX_CHARS_PER_TOKEN = 10
 
 
 class ClassifyRequest(BaseModel):
-    model_name: str = Field(..., min_length=1)
-    text: str = Field(..., min_length=1)
-    # Tokens each window shares with the one before.
-    overlap: int = Field(128, ge=0)
+    model_name: str = Field(..., min_length=1, description="Alias from MODELS.")
+    text: str = Field(..., min_length=1, description="Text of any length.")
+    overlap: int = Field(
+        128,
+        ge=0,
+        description="Tokens each window shares with the one before. "
+        "Must be below the window's text tokens (window minus special tokens).",
+    )
+    window: int | None = Field(
+        None,
+        ge=1,
+        description=f"Tokens per window, special tokens included. "
+        f"Default {DEFAULT_WINDOW}, capped at the model's max length. "
+        "Can't go over the model's max length.",
+    )
 
 
 class Window(BaseModel):
-    start: int
-    end: int
-    tokens: int
-    scores: dict[str, float]
+    start: int = Field(description="Window start, in UTF-16 code units.")
+    end: int = Field(description="Window end (exclusive), in UTF-16 code units.")
+    tokens: int = Field(description="Window length, special tokens included.")
+    scores: dict[str, float] = Field(
+        description="Every label of the model with its score, not calibrated."
+    )
 
 
 class ClassifyResponse(BaseModel):
     model_name: str
     offset_unit: Literal["utf-16"] = "utf-16"
-    windows: list[Window]
+    windows: list[Window] = Field(description="Windows in text order.")
 
 
 # Error logs never include exception text, because it can carry the user's input.
@@ -86,12 +106,14 @@ class ClassifierService:
         responses={
             400: {"description": "Unknown model_name"},
             413: {"description": "Windows over MAX_REQUEST_TOKENS in total"},
-            422: {"description": "Invalid body, or overlap too large for the model"},
+            422: {
+                "description": "Invalid body, window over the model max, or overlap too large"
+            },
             503: {"description": "Insufficient memory for inference"},
         },
     )
     def classify(self, req: ClassifyRequest) -> ClassifyResponse:
-        """Split `text` into overlapping windows the model fits and score each.
+        """Split `text` into overlapping windows of `window` tokens and score each.
 
         Windows come back in text order, each with its [start, end) in UTF-16
         code units (`text.slice(start, end)` in JS) and every label of the
@@ -102,17 +124,23 @@ class ClassifierService:
             raise HTTPException(
                 400, f"Unknown model_name. Available: {', '.join(self.classifiers)}"
             )
-        body = classifier.window_body
+        window = req.window or min(DEFAULT_WINDOW, classifier.max_tokens)
+        if window > classifier.max_tokens:
+            raise HTTPException(
+                422,
+                f"window must be at most {classifier.max_tokens} for {req.model_name}.",
+            )
+        body = classifier.window_body(window)
         if req.overlap >= body:
             raise HTTPException(
-                422, f"overlap must be below {body} for {req.model_name}."
+                422, f"overlap must be below {body} for a {window}-token window."
             )
 
         limit = config.env.MAX_REQUEST_TOKENS
         too_long = HTTPException(413, f"text needs more than {limit} tokens.")
         if len(req.text) > limit * MAX_CHARS_PER_TOKEN:
             raise too_long
-        windows = classifier.windows(req.text, req.overlap)
+        windows = classifier.windows(req.text, req.overlap, window)
         if sum(len(ids) for _, _, ids in windows) > limit:
             raise too_long
 

@@ -175,13 +175,14 @@ class OnnxClassifier:
             "trt_profile_max_shapes": shapes(TENSORRT_MAX_ROWS, self.max_tokens),
         }
 
-    @property
-    def window_body(self) -> int:
-        """Text tokens per window, special tokens excluded."""
-        return self.max_tokens - len(self.prefix) - len(self.suffix)
+    def window_body(self, window: int) -> int:
+        """Text tokens in a window of `window` tokens, special tokens excluded."""
+        return window - len(self.prefix) - len(self.suffix)
 
-    def windows(self, text: str, overlap: int) -> list[tuple[int, int, list[int]]]:
-        """Split `text` into windows of up to `max_tokens` tokens, each sharing
+    def windows(
+        self, text: str, overlap: int, window: int
+    ) -> list[tuple[int, int, list[int]]]:
+        """Split `text` into windows of up to `window` tokens, each sharing
         `overlap` tokens with the one before. Returns (start, end, ids) per
         window, with [start, end) in UTF-16 code units, as JS String.slice takes.
         """
@@ -190,10 +191,11 @@ class OnnxClassifier:
         ids, offsets = enc.ids, enc.offsets
         # Offsets count code points. A JS string counts astral characters twice.
         astral = [m.start() for m in ASTRAL.finditer(text)]
+        body = self.window_body(window)
         out = []
         first = 0
         while first < len(ids):
-            last = min(first + self.window_body, len(ids))
+            last = min(first + body, len(ids))
             start, end = offsets[first][0], offsets[last - 1][1]
             out.append(
                 (
