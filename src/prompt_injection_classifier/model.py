@@ -185,7 +185,8 @@ class OnnxClassifier:
         `overlap` tokens with the one before. Returns (start, end, ids) per
         window, with [start, end) in UTF-16 code units, as JS String.slice takes.
         """
-        enc = self.tokenizer.encode(text, add_special_tokens=False)
+        # encode_batch releases the GIL, encode holds it for the whole page.
+        enc = self.tokenizer.encode_batch([text], add_special_tokens=False)[0]
         ids, offsets = enc.ids, enc.offsets
         # Offsets count code points. A JS string counts astral characters twice.
         astral = [m.start() for m in ASTRAL.finditer(text)]
