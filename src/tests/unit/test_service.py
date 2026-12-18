@@ -1,7 +1,8 @@
 import threading
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import numpy as np
 import pytest
@@ -10,7 +11,8 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 from ray import serve
 
-from prompt_injection_classifier.config import env
+from prompt_injection_classifier import model
+from prompt_injection_classifier.config import ModelSpec, env
 from prompt_injection_classifier.model import OnnxClassifier, activate, download_gcs
 from prompt_injection_classifier.service import (
     MAX_CHARS_PER_TOKEN,
@@ -202,6 +204,7 @@ def test_windows_overlap_and_slice_like_js():
     ]
     assert clf.windows(text, overlap=0, window=5)[1][2] == [1, 5, 6, 7, 2]
     assert clf.windows("   ", overlap=0, window=5) == []
+    assert clf.scores([]) == []
     assert [ids for _, _, ids in clf.windows("a b c", overlap=0, window=3)] == [
         [1, 3, 2],
         [1, 4, 2],
@@ -228,6 +231,129 @@ def test_scores_batches_shortest_first_and_keeps_input_order(monkeypatch):
     # to [1,1,2] gives 4*3, so it starts a new batch, and 2*6 does too. The 8
     # is over the limit on its own, so it runs alone.
     assert [[len(ids) for ids in b] for b in seen] == [[1, 1, 2], [3], [6], [8]]
+
+
+def test_parallel_windows_requires_tensorrt():
+    with pytest.raises(ValueError, match="requires tensorrt"):
+        OnnxClassifier(ModelSpec(source="local", parallel_windows=True))
+
+
+@pytest.mark.parametrize("fixed_shape", [[1, 1024], [1, "tokens"]])
+def test_parallel_windows_startup(tmp_path, monkeypatch, fixed_shape):
+    import onnxruntime as ort
+
+    word_classifier(5).tokenizer.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text('{"model_max_length": 1024}')
+    monkeypatch.setattr(env, "DEVICE", "cuda")
+    monkeypatch.setattr(ort, "preload_dlls", Mock())
+    monkeypatch.setattr(OnnxClassifier, "_tensorrt_options", Mock(return_value={}))
+    options = [Mock(), Mock()]
+    monkeypatch.setattr(ort, "SessionOptions", Mock(side_effect=options))
+    dynamic, fixed = Mock(), Mock()
+    for session, shape in [(dynamic, ["batch", "tokens"]), (fixed, fixed_shape)]:
+        session.get_inputs.return_value = [
+            SimpleNamespace(name="input_ids", shape=shape)
+        ]
+        session.get_providers.return_value = ["TensorrtExecutionProvider"]
+        session.run.return_value = [np.array([[0, 1]])]
+    monkeypatch.setattr(ort, "InferenceSession", Mock(side_effect=[dynamic, fixed]))
+
+    spec = ModelSpec(source=str(tmp_path), tensorrt=True, parallel_windows=True)
+    if fixed_shape != [1, 1024]:
+        with pytest.raises(ValueError, match="dimensions were not applied"):
+            OnnxClassifier(spec)
+        fixed.run.assert_not_called()
+        return
+
+    OnnxClassifier(spec)
+    options[0].add_free_dimension_override_by_name.assert_not_called()
+    assert options[1].add_free_dimension_override_by_name.call_args_list == [
+        call("batch", 1),
+        call("tokens", 1024),
+    ]
+    assert dynamic.run.call_args.args[1]["input_ids"].shape == (1, 8)
+    assert fixed.run.call_args.args[1]["input_ids"].shape == (1, 1024)
+
+
+@pytest.fixture
+def parallel():
+    clf = word_classifier(5)
+    clf.labels, clf.multi_label = {0: "SAFE", 1: "INJECTION"}, False
+    clf.input_names = {"input_ids", "attention_mask", "token_type_ids"}
+    clf.session = Mock()
+    clf._full_session = Mock()
+    return clf
+
+
+def test_full_windows_overlap_tail_and_keep_order(parallel, monkeypatch):
+    overlap = threading.Barrier(2, timeout=2)
+
+    def full(_, feed):
+        if feed["input_ids"][0, 0] == 1:
+            overlap.wait()
+        assert feed["input_ids"].shape == (1, 5)
+        assert feed["attention_mask"].all() and not feed["token_type_ids"].any()
+        return [np.array([[0, feed["input_ids"][0, 0]]])]
+
+    def tail(_, feed):
+        overlap.wait()
+        assert feed["input_ids"].tolist() == [[3, 3]]
+        return [np.array([[0, 3]])]
+
+    parallel._full_session.run.side_effect = full
+    parallel.session.run.side_effect = tail
+    with ThreadPoolExecutor(2) as pool:
+        monkeypatch.setattr(model, "_inference_threads", pool)
+        scores = parallel.scores([[1] * 5, [2] * 5, [3, 3]])
+    assert [s["INJECTION"] for s in scores] == pytest.approx(
+        [activate(np.array([0, i]), False)[1] for i in (1, 2, 3)]
+    )
+    parallel.session.run.assert_called_once()
+
+
+def test_only_full_windows_skip_dynamic_session(parallel):
+    parallel._full_session.run.return_value = [np.array([[0, 1]])]
+    assert len(parallel.scores([[1] * 5, [2] * 5])) == 2
+    parallel.session.run.assert_not_called()
+
+
+def test_short_windows_use_original_batching(parallel, monkeypatch):
+    monkeypatch.setattr(env, "BATCH_TOKENS", 6)
+    parallel._score_batch = Mock(return_value=[{"SAFE": 1.0}, {"SAFE": 0.5}])
+    assert parallel.scores([[1, 2, 3], [4, 5]]) == [{"SAFE": 0.5}, {"SAFE": 1.0}]
+    parallel._full_session.run.assert_not_called()
+    parallel._score_batch.assert_called_once_with([[4, 5], [1, 2, 3]])
+
+
+def test_tail_oom_skips_remaining_full_windows(parallel, monkeypatch):
+    parallel.session.run.side_effect = RuntimeError("CUDA out of memory")
+    with ThreadPoolExecutor(1) as pool:
+        monkeypatch.setattr(model, "_inference_threads", pool)
+        with pytest.raises(MemoryError):
+            parallel.scores([[1] * 5] * 127 + [[2, 3]])
+    parallel._full_session.run.assert_not_called()
+
+
+def test_tail_failure_during_first_full_window(parallel):
+    tail = Future()
+    parallel._submit_batch = Mock(return_value=tail)
+
+    def run_first_window(_, feed):
+        tail.set_exception(MemoryError())
+        return [np.array([[0, 1]])]
+
+    parallel._full_session.run.side_effect = run_first_window
+    with pytest.raises(MemoryError):
+        parallel.scores([[1] * 5, [2] * 5, [3, 3]])
+    parallel._full_session.run.assert_called_once()
+
+
+def test_full_window_oom_reaches_service(service, parallel):
+    parallel._full_session.run.side_effect = RuntimeError("CUDA out of memory")
+    service.classifiers["m"] = parallel
+    with pytest.raises(HTTPException) as exc:
+        service.classify(request("a b c d e", overlap=1))
+    assert exc.value.status_code == 503
 
 
 def test_scores_caps_rows_per_batch(monkeypatch):

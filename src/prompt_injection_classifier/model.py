@@ -4,7 +4,7 @@ import json
 import os
 import re
 from bisect import bisect_left
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +18,13 @@ from prompt_injection_classifier.config import ModelSpec, env
 _inference_threads = ThreadPoolExecutor(env.INFERENCE_THREADS)
 # onnxruntime errors that mean the GPU is out of memory or broken, not that the
 # input is bad.
-GPU_ERRORS = ("Failed to allocate memory", "CUDA failure", "CUBLAS", "CUDNN")
+GPU_ERRORS = (
+    "Failed to allocate memory",
+    "CUDA out of memory",
+    "CUDA failure",
+    "CUBLAS",
+    "CUDNN",
+)
 # TensorRT engines are built for a fixed range of shapes: up to this many
 # tokens per window (the 1024-token windows the models are trained on) and
 # TENSORRT_MAX_ROWS windows per batch.
@@ -80,11 +86,13 @@ def _read_json(path: Path) -> dict:
 class OnnxClassifier:
     # Most windows per batch, None for no limit.
     max_rows: int | None = None
+    _full_session = None
 
     def __init__(self, spec: ModelSpec) -> None:
-        import onnxruntime as ort
         from tokenizers import Tokenizer
 
+        if spec.parallel_windows and not spec.tensorrt:
+            raise ValueError("parallel_windows requires tensorrt")
         root = download(spec)
 
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
@@ -102,37 +110,12 @@ class OnnxClassifier:
         )
         self.max_tokens = 512 if max_tokens > 100_000 else max_tokens
 
-        provider = f"{env.DEVICE.upper()}ExecutionProvider"
-        if env.DEVICE == "cuda":
-            # CUDA and cuDNN come from the onnxruntime-gpu[cuda,cudnn] wheels.
-            ort.preload_dlls()
-        options = ort.SessionOptions()  # ty: ignore [possibly-missing-attribute]
-        options.intra_op_num_threads = env.INTRA_OP_THREADS
-        options.inter_op_num_threads = 1
-        # The arena grows by what a run asks for, not to the next power of two.
-        provider_options = (
-            {"arena_extend_strategy": "kSameAsRequested"}
-            if env.DEVICE == "cuda"
-            else {}
-        )
-        providers = [(provider, provider_options)]
         if spec.tensorrt:
             if env.DEVICE != "cuda":
                 raise ValueError(f"tensorrt needs DEVICE=cuda for {spec.source}")
             self.max_tokens = min(self.max_tokens, TENSORRT_MAX_TOKENS)
             self.max_rows = TENSORRT_MAX_ROWS
-            provider = "TensorrtExecutionProvider"
-            providers.insert(0, (provider, self._tensorrt_options(root, spec)))
-        self.session = ort.InferenceSession(
-            str(root / spec.onnx_file), options, providers=providers
-        )
-        # onnxruntime falls back to CPU silently when CUDA is missing. Fail
-        # instead: a GPU deployment running on CPU is ~50x slower.
-        if provider not in self.session.get_providers():
-            raise RuntimeError(f"{provider} is not available")
-        # onnxruntime also retries on CPU after a provider failure at run time
-        # and stays there. Raise instead.
-        self.session.disable_fallback()
+        self.session = self._create_session(root, spec)
         self.input_names = {i.name for i in self.session.get_inputs()}
         # Special tokens around one sequence, e.g. [CLS] ... [SEP].
         plain = self.tokenizer.encode("a", add_special_tokens=False).ids
@@ -142,11 +125,68 @@ class OnnxClassifier:
         if spec.tensorrt:
             # The first run builds the engine, so do it before taking requests.
             self._score_batch([[0] * 8])
+        if spec.parallel_windows:
+            self._full_session = self._create_session(root, spec, fixed=True)
+            self._score_parallel([[0] * self.max_tokens])
 
-    def _tensorrt_options(self, root: Path, spec: ModelSpec) -> dict:
+    def _window_dimensions(self) -> tuple[str, str]:
+        inputs = self.session.get_inputs()
+        shape = inputs[0].shape
+        if any(i.shape != shape for i in inputs):
+            raise ValueError("parallel_windows requires matching input shapes")
+        match shape:
+            case [str(batch), str(sequence)] if batch != sequence:
+                return batch, sequence
+        raise ValueError(
+            "parallel_windows requires named batch and sequence dimensions"
+        )
+
+    def _create_session(self, root: Path, spec: ModelSpec, *, fixed: bool = False):
+        import onnxruntime as ort
+
+        options = ort.SessionOptions()  # ty: ignore [possibly-missing-attribute]
+        options.intra_op_num_threads = env.INTRA_OP_THREADS
+        options.inter_op_num_threads = 1
+        provider = f"{env.DEVICE.upper()}ExecutionProvider"
+        provider_options = {}
+        if env.DEVICE == "cuda":
+            ort.preload_dlls()
+            provider_options["arena_extend_strategy"] = "kSameAsRequested"
+        providers = [(provider, provider_options)]
+        if fixed:
+            batch, sequence = self._window_dimensions()
+            options.add_free_dimension_override_by_name(batch, 1)
+            options.add_free_dimension_override_by_name(sequence, self.max_tokens)
+        if spec.tensorrt:
+            provider = "TensorrtExecutionProvider"
+            trt = self._tensorrt_options(root, spec, fixed=fixed)
+            providers.insert(0, (provider, trt))
+        session = ort.InferenceSession(
+            str(root / spec.onnx_file), options, providers=providers
+        )
+        # Never silently fall back to CPU on startup or after a GPU failure.
+        if provider not in session.get_providers():
+            raise RuntimeError(f"{provider} is not available")
+        session.disable_fallback()
+        if fixed and any(i.shape != [1, self.max_tokens] for i in session.get_inputs()):
+            raise ValueError("TensorRT full-window dimensions were not applied")
+        return session
+
+    def _tensorrt_options(self, root: Path, spec: ModelSpec, *, fixed: bool) -> dict:
         import importlib
 
         import onnxruntime as ort
+
+        cache = root / (f"tensorrt-1x{self.max_tokens}" if fixed else "tensorrt")
+        options = {
+            "trt_fp16_enable": True,
+            "trt_engine_cache_enable": True,
+            "trt_engine_cache_path": str(cache),
+            "trt_timing_cache_enable": True,
+            "trt_timing_cache_path": str(cache),
+        }
+        if fixed:
+            return options
 
         # The tensorrt-cu12-libs wheel loads libnvinfer on import, where
         # onnxruntime's TensorRT provider finds it.
@@ -162,13 +202,7 @@ class OnnxClassifier:
         def shapes(rows: int, tokens: int) -> str:
             return ",".join(f"{n}:{rows}x{tokens}" for n in names)
 
-        cache = str(root / "tensorrt")
-        return {
-            "trt_fp16_enable": True,
-            "trt_engine_cache_enable": True,
-            "trt_engine_cache_path": cache,
-            "trt_timing_cache_enable": True,
-            "trt_timing_cache_path": cache,
+        return options | {
             "trt_profile_min_shapes": shapes(1, 1),
             # Full windows, one per batch, are the common case.
             "trt_profile_opt_shapes": shapes(1, self.max_tokens),
@@ -212,9 +246,18 @@ class OnnxClassifier:
     def scores(self, seqs: list[list[int]]) -> list[dict[str, float]]:
         """Score every sequence, in input order. Each must fit `max_tokens`.
 
-        Sequences run shortest first, in batches of up to BATCH_TOKENS padded
-        tokens, so similar lengths share a batch and padding stays small.
+        Full windows can overlap the short final window. Other inputs run shortest first
+        in batches of up to BATCH_TOKENS padded tokens.
         """
+        if not seqs:
+            return []
+        if (
+            self._full_session is not None
+            and len(seqs) > 1
+            and all(len(row) == self.max_tokens for row in seqs[:-1])
+        ):
+            return self._score_parallel(seqs)
+
         groups: list[list[int]] = [[]]
         for i in sorted(range(len(seqs)), key=lambda i: len(seqs[i])):
             # Sorted, so seqs[i] is the longest and sets the padded length.
@@ -231,22 +274,54 @@ class OnnxClassifier:
                 results[i] = s
         return results
 
+    def _score_parallel(self, seqs: list[list[int]]) -> list[dict[str, float]]:
+        if len(seqs[-1]) == self.max_tokens:
+            return _inference_threads.submit(self._run_full, seqs).result()
+
+        # With one worker a failed tail should stop the page before the first full window.
+        tail = self._submit_batch(seqs[-1:])
+        full = _inference_threads.submit(self._run_full, seqs[:-1], tail)
+        wait([full, tail])
+        return full.result() + tail.result()
+
+    def _run_full(
+        self, rows: list[list[int]], tail: Future | None = None
+    ) -> list[dict[str, float]]:
+        feed = self._mask_inputs(np.ones((1, self.max_tokens), dtype=np.int64))
+        scores = []
+        for row in np.asarray(rows, dtype=np.int64):
+            if tail is not None and tail.done() and tail.exception() is not None:
+                break
+            feed["input_ids"] = row[None]
+            scores.extend(self._run(self._full_session, feed))
+        return scores
+
     def _score_batch(self, batch: list[list[int]]) -> list[dict[str, float]]:
         """One forward pass over sequences padded to the longest one. Padding
         is masked out, so scores match one sequence at a time."""
+        return self._submit_batch(batch).result()
+
+    def _submit_batch(self, batch: list[list[int]]) -> Future[list[dict[str, float]]]:
         input_ids = np.zeros((len(batch), max(map(len, batch))), dtype=np.int64)
         attention_mask = np.zeros_like(input_ids)
         for row, ids in enumerate(batch):
             input_ids[row, : len(ids)] = ids
             attention_mask[row, : len(ids)] = 1
-        inputs = {
-            "input_ids": input_ids,
-            "attention_mask": attention_mask,
-            "token_type_ids": np.zeros_like(input_ids),
-        }
-        feed = {k: v for k, v in inputs.items() if k in self.input_names}
+        feed = self._mask_inputs(attention_mask)
+        feed["input_ids"] = input_ids
+        return _inference_threads.submit(self._run, self.session, feed)
+
+    def _mask_inputs(self, mask: np.ndarray) -> dict[str, np.ndarray]:
+        feed = {}
+        if "attention_mask" in self.input_names:
+            feed["attention_mask"] = mask
+        if "token_type_ids" in self.input_names:
+            feed["token_type_ids"] = np.zeros_like(mask)
+        return feed
+
+    def _run(self, session, feed) -> list[dict[str, float]]:
         try:
-            outputs = _inference_threads.submit(self.session.run, None, feed).result()
+            outputs = session.run(None, feed)
         except Exception as exc:
             # onnxruntime reports GPU failures as generic exceptions.
             if any(e in str(exc) for e in GPU_ERRORS):

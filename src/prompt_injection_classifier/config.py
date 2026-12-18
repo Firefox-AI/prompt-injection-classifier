@@ -16,6 +16,8 @@ class ModelSpec(BaseModel):
     # Run on TensorRT in fp16 (cuda only), ~1.9x the CUDA provider on L4. The
     # engine builds at startup, ~1 min, and windows are capped at 1024 tokens.
     tensorrt: bool = False
+    # Run full windows in a second TensorRT session alongside the short final window.
+    parallel_windows: bool = False
 
 
 class Env(BaseSettings):
